@@ -107,7 +107,14 @@ class DisbursementSystem:
             raise ValueError("business_date must be YYYY-MM-DD") from None
         _required_text(payee_id, "payee_id")
         _required_text(entered_by, "entered_by")
-        encoded = json.dumps(inputs, allow_nan=False)
+        try:
+            encoded = json.dumps(inputs, allow_nan=False)
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            try:
+                description = repr(inputs)
+            except Exception:
+                description = "<unreadable input>"
+            encoded = json.dumps({"unreadable_input": description})
         self.db.execute("BEGIN IMMEDIATE")
         try:
             if self.db.execute("SELECT 1 FROM closed_dates WHERE business_date = ?", (business_date,)).fetchone():

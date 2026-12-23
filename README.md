@@ -34,6 +34,8 @@ from the event to that date; today is zero. Every routing input is required,
 including an explicit `None` when there is no contact change on record.
 Missing or unreadable inputs result in `HLD-DATA`. If an amount is unreadable,
 all requests for that payee and date are held because their total is unknown.
+Inputs that cannot be JSON-encoded are stored as a diagnostic representation
+and treated as unreadable, not interpreted or guessed.
 
 Enter **all** requests for a business date before calling
 `close_business_date`. Closing atomically freezes that date, sums amounts for

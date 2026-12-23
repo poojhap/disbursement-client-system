@@ -90,6 +90,14 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.system.complete_review(request_id, "legal-1", "legal", "lifted")
 
+    def test_non_json_input_is_recorded_and_held(self):
+        first = self.submit(request())
+        second = self.submit(request(amount=float("nan")))
+        self.system.close_business_date("2026-01-02", "closer")
+        for request_id in (first, second):
+            self.assertEqual(self.system.get_request(request_id)["reason"], "HLD-DATA")
+        self.assertIn("nan", self.system.get_request(second)["inputs"]["unreadable_input"])
+
     def test_callback_hold_and_lift(self):
         item = self.submit(request(days_since_contact_change=0))
         self.system.close_business_date("2026-01-02", "closer")
