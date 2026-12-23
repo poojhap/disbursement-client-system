@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import tempfile
 import unittest
 from decimal import Decimal
@@ -131,11 +132,37 @@ class WorkflowTests(unittest.TestCase):
         self.system = DisbursementSystem(self.path)
         row = self.system.get_request(item)
         self.assertEqual((row["procedure_version"], row["inputs"], row["released_by"]),
-                         ("1.0", request(days_since_contact_change=2), "associate"))
+                         ("0.1 (draft)", request(days_since_contact_change=2), "associate"))
         actions = [r["action"] for r in self.system.db.execute(
             "SELECT action FROM events WHERE request_id = ? ORDER BY id", (item,)
         )]
         self.assertEqual(actions, ["entered", "routed", "confirmed", "released"])
+        self.assertEqual(self.system.get_payments(item)[0]["status"], "simulated_sent")
+
+    def test_existing_database_is_migrated_without_changing_records(self):
+        path = os.path.join(self.temp.name, "old.sqlite")
+        connection = sqlite3.connect(path)
+        connection.executescript("""
+            CREATE TABLE requests (
+                id INTEGER PRIMARY KEY,
+                business_date TEXT NOT NULL, payee_id TEXT NOT NULL,
+                entered_by TEXT NOT NULL, inputs TEXT NOT NULL,
+                procedure_version TEXT NOT NULL, combined_amount TEXT,
+                route TEXT, reason TEXT, released_by TEXT, released_at TEXT
+            );
+            INSERT INTO requests (business_date, payee_id, entered_by, inputs, procedure_version)
+            VALUES ('2026-01-02', 'old-payee', 'entry', '{}', '1.0');
+        """)
+        connection.close()
+        migrated = DisbursementSystem(path)
+        try:
+            row = migrated.get_request(1)
+            self.assertEqual(row["procedure_version"], "1.0")
+            self.assertIsNone(row["policy_variant"])
+            self.assertIsNone(row["submitted_inputs"])
+            self.assertEqual(migrated.get_payments(1), [])
+        finally:
+            migrated.close()
 
 
 if __name__ == "__main__":
