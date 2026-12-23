@@ -3,16 +3,19 @@
 import argparse
 import json
 import logging
+import mimetypes
 import re
 import sqlite3
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from disbursement import DisbursementSystem
 
 
 MAX_BODY = 1024 * 1024
+FRONTEND_DIR = Path(__file__).resolve().parent / "frontend" / "dist"
 
 
 def _json_compatible(value):
@@ -101,17 +104,30 @@ class APIHandler(BaseHTTPRequestHandler):
         system = None
         try:
             path = urlsplit(self.path).path
+            if verb == "GET" and (path == "/" or re.fullmatch(r"/assets/[A-Za-z0-9_.-]+", path)):
+                file_path = FRONTEND_DIR / ("index.html" if path == "/" else path.lstrip("/"))
+                if not file_path.is_file():
+                    self._respond(404, {"error": "frontend not built; run npm install and npm run build in frontend"})
+                    return
+                body = file_path.read_bytes()
+                self.send_response(200)
+                content_type = "text/javascript" if file_path.suffix == ".js" else mimetypes.guess_type(file_path.name)[0]
+                self.send_header("Content-Type", content_type or "application/octet-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if verb == "GET" and path == "/health":
                 system = DisbursementSystem(self.server.database)
-                if verb == "GET" and path == "/requests":
-                    self._respond(200, {"requests": system.list_requests()})
-                    return
-                if verb == "GET" and path == "/payments":
-                    self._respond(200, {"payments": system.list_payments()})
-                    return
                 self._respond(200, {"status": "ok"})
                 return
             system = DisbursementSystem(self.server.database)
+            if verb == "GET" and path == "/requests":
+                self._respond(200, {"requests": system.list_requests()})
+                return
+            if verb == "GET" and path == "/payments":
+                self._respond(200, {"payments": system.list_payments()})
+                return
             if verb == "POST" and path == "/requests/batch":
                 body = self._body()
                 requests = body.get("requests")

@@ -5,6 +5,8 @@ import tempfile
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
 
 from server import APIHandler
 
@@ -55,6 +57,49 @@ class APITests(unittest.TestCase):
 
     def entry(self, payee, values, actor="entry"):
         return {"payee_id": payee, "entered_by": actor, "inputs": values}
+
+    def test_request_and_payment_lists_reflect_persisted_workflow(self):
+        status, result = self.batch([self.entry("payee", inputs())])
+        self.assertEqual(status, 201)
+        request_id = result["request_ids"][0]
+        status, listing = self.call("GET", "/requests")
+        self.assertEqual(status, 200)
+        self.assertEqual([row["id"] for row in listing["requests"]], [request_id])
+        self.assertEqual(self.call("GET", "/payments"), (200, {"payments": []}))
+        self.assertEqual(self.close_date()[0], 200)
+        status, listing = self.call("GET", "/payments")
+        self.assertEqual(status, 200)
+        self.assertEqual([(row["payee_id"], row["amount"]) for row in listing["payments"]],
+                         [("payee", "500.00")])
+
+    def test_frontend_serves_only_index_and_assets(self):
+        dist = Path(self.temp.name) / "dist"
+        (dist / "assets").mkdir(parents=True)
+        (dist / "index.html").write_text("<html>workbench</html>", encoding="utf-8")
+        (dist / "assets" / "app.js").write_text("console.log('workbench')", encoding="utf-8")
+        (dist / "private.txt").write_text("not public", encoding="utf-8")
+        with patch("server.FRONTEND_DIR", dist):
+            conn = http.client.HTTPConnection(*self.server.server_address)
+            try:
+                conn.request("GET", "/")
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertIn(b"workbench", response.read())
+                conn.request("GET", "/assets/app.js")
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader("Content-Type"), "text/javascript")
+                response.read()
+                conn.request("GET", "/private.txt")
+                response = conn.getresponse()
+                self.assertEqual(response.status, 404)
+                response.read()
+                conn.request("GET", "/assets/../private.txt")
+                response = conn.getresponse()
+                self.assertEqual(response.status, 404)
+                response.read()
+            finally:
+                conn.close()
 
     def test_documented_golden_cases_through_api(self):
         cases = [

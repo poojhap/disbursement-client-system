@@ -3,3 +3,5 @@ __pycache__/
 *.sqlite
 *.sqlite-journal
 .vscode/
+frontend/node_modules/
+frontend/dist/

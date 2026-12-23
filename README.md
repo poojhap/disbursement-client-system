@@ -4,16 +4,24 @@ A synthetic Python and SQLite application for comparing disbursement routing
 with a rule engine. It simulates sending payments; it does not transfer money.
 Use synthetic data only.
 
+For the complete workflow, architecture, and data model, see the
+[end-to-end guide](END_TO_END_GUIDE.md).
+
 ## Run
 
-Requires Python 3 and the standard library:
+Requires Python 3 and Node.js 24 with npm. Build the Vue interface once:
 
 ```powershell
+Set-Location frontend
+npm ci
+npm run build
+Set-Location ..
 python -m unittest -v
 python server.py --database disbursements.sqlite
 ```
 
-The API listens on `http://127.0.0.1:8000` by default. Use `--host` and
+Open the interface at `http://127.0.0.1:8000`. The API listens at the same
+address. Rebuild the frontend after changing its source. Use `--host` and
 `--port` to change the address. It has no authentication or authorization:
 do not expose it to untrusted networks or use it for real payments.
 
