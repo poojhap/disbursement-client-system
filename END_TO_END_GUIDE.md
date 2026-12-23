@@ -153,6 +153,59 @@ stable payee IDs: the application does not store a separate client account
 identifier or verify that two occurrences of an ID describe the same
 recipient.
 
+### Exact validation rules
+
+Validation occurs in two layers. Submission-level errors reject the entire
+batch and return HTTP `400`; routing-data errors are stored and become a
+group `HLD-DATA` when the business date closes.
+
+| Area | Submission rule and result |
+| --- | --- |
+| Request HTTP body | Must be valid UTF-8 JSON with a JSON object at the top level and a valid `Content-Length`; maximum size is 1 MiB. Invalid JSON, a JSON scalar/array at the top level, or a missing/non-numeric/oversized length returns `400`. |
+| Batch envelope | `business_date` must be a real date represented exactly as `YYYY-MM-DD`; `requests` must be a nonempty JSON array. The server ignores additional envelope fields. |
+| Request envelope | Each array item must be an object. `payee_id` and `entered_by` must be strings containing at least one non-whitespace character. Whitespace is not trimmed before storage. Additional request fields are ignored by the backend, although the public input object is preserved. |
+| Amount | Valid normalized amount is a positive decimal string in the form `NNN.NN`. If the whole-number portion is zero, it must be a single `0`; `0.00` itself and negative amounts are invalid. API JSON integers or decimals with no fractional cents are normalized to a two-decimal string. Examples: `10000`, `10000.0`, and `"10000.00"` can become `"10000.00"`; `"010.00"`, `"10"`, `"10.000"`, `null`, and values with fractional cents hold the group. |
+| Payee type | Public values are case-sensitive `first_party` and `third_party`. Unknown values normalize to a missing/invalid value and produce `HLD-DATA`. |
+| Method | Public values are case-sensitive `wire`, `ach`, and `check`. Unknown values normalize to a missing/invalid value and produce `HLD-DATA`. |
+| Day fields | Must be JSON integers greater than or equal to zero. JSON booleans are not integers for routing purposes. Negative and fractional values are invalid; `days_since_contact_change` may explicitly be `null`, but the field itself must not be omitted. |
+| Boolean flags | `account_restricted` and `exploitation_concern` must be JSON `true` or `false`; strings such as `"No"` and numeric `0` or `1` are invalid. |
+| Unknown fields | Public input fields not in the seven-field schema are preserved in `submitted_inputs` but omitted from normalized `inputs` and therefore do not affect routing. |
+
+The browser normally supplies the required seven fields. For missing selections
+it sends `null` values; for an unknown contact-change state it can omit
+`days_since_contact_change`. Both outcomes are intentionally visible in
+stored submitted data and route to `HLD-DATA` if the backend considers the
+input incomplete.
+
+### JSON input examples
+
+The browser and API use the following canonical batch shape:
+
+```json
+{
+  "business_date": "2026-12-23",
+  "requests": [
+    {
+      "payee_id": "payee-123",
+      "entered_by": "entry-user",
+      "inputs": {
+        "amount": "10000.00",
+        "payee_type": "third_party",
+        "payee_age_days": 365,
+        "days_since_contact_change": null,
+        "account_restricted": false,
+        "exploitation_concern": false,
+        "method": "wire"
+      }
+    }
+  ]
+}
+```
+
+Numeric `amount` values use exact decimal parsing. Decimal JSON numbers are
+converted to strings in the submitted snapshot, so the API may return
+`"10000.00"` when the caller originally sent `10000` or `10000.0`.
+
 ## 5. End-to-end walkthrough
 
 This example submits two requests for the same payee, routes them using their
@@ -385,6 +438,139 @@ submission error: it is recorded as a routing result when the date closes.
 Unexpected server exceptions are not guaranteed to return a structured JSON
 error.
 
+### Output and response format
+
+Responses from the REST API are JSON. The server sends
+`Content-Type: application/json; charset=utf-8` and an HTTP success or error
+status. JSON `null` is used for values that have not been determined, such as
+the route before closure or the releaser before payment release. Monetary
+fields are JSON strings so decimal precision and two-decimal formatting are
+preserved.
+
+#### Batch response
+
+`POST /requests/batch` returns HTTP `201`:
+
+```json
+{
+  "request_ids": [1, 2]
+}
+```
+
+#### Request response
+
+`GET /requests/{id}`, and successful review or escalation requests, return
+the current request object directly:
+
+```json
+{
+  "id": 1,
+  "business_date": "2026-12-23",
+  "payee_id": "payee-123",
+  "entered_by": "entry-user",
+  "inputs": {
+    "amount": "10000.00",
+    "payee_type": "Third party",
+    "payee_age": 365,
+    "days_since_contact_change": null,
+    "account_restriction": false,
+    "exploitation_concern": false,
+    "method": "Wire"
+  },
+  "procedure_version": "0.1 (draft)",
+  "combined_amount": "10000.00",
+  "route": "Callback",
+  "reason": "CBK-3P-WIRE",
+  "released_by": null,
+  "released_at": null,
+  "submitted_inputs": {
+    "amount": "10000.00",
+    "payee_type": "third_party",
+    "payee_age_days": 365,
+    "days_since_contact_change": null,
+    "account_restricted": false,
+    "exploitation_concern": false,
+    "method": "wire"
+  },
+  "policy_variant": "split-callback-v1"
+}
+```
+
+`inputs` is the internal normalized contract and uses `payee_age`,
+`account_restriction`, display-case `First party`/`Third party`, and
+display-case method values. `submitted_inputs` uses the public API contract.
+Consumers that compare this application with a rule engine should agree in
+advance which of these two shapes they are comparing.
+
+#### Collections
+
+`GET /requests` returns `{"requests": [...]}` and `GET /payments` returns
+`{"payments": [...]}`. Collection order is ascending database ID; the browser
+reverses request order for display so the newest request appears first.
+Collection responses are not paginated or filtered server-side and return all
+rows currently present in the SQLite database.
+
+#### Event response
+
+`GET /requests/{id}/events` returns:
+
+```json
+{
+  "events": [
+    {
+      "id": 1,
+      "request_id": 1,
+      "occurred_at": "2026-12-23T10:20:30.000000+00:00",
+      "actor": "entry-user",
+      "action": "entered",
+      "route": null,
+      "reason": null
+    }
+  ]
+}
+```
+
+Common actions are `entered`, `routed`, `confirmed`, `callback failed`,
+`callback unanswered`, `escalated`, `lifted`, `approved`, and `released`,
+depending on the workflow. Each request has its own event list even when a
+single action changes an entire group.
+
+#### Payment response
+
+`GET /requests/{id}/payments` returns an object containing a `payments`
+array; an unreleased or held request has an empty array. A payment has:
+
+```json
+{
+  "id": 1,
+  "business_date": "2026-12-23",
+  "payee_id": "payee-123",
+  "method": "Wire",
+  "amount": "10000.00",
+  "status": "simulated_sent",
+  "sent_at": "2026-12-23T11:15:00.000000+00:00"
+}
+```
+
+#### Close-date and error responses
+
+A successful date closure returns HTTP `200`:
+
+```json
+{
+  "business_date": "2026-12-23",
+  "status": "closed"
+}
+```
+
+Structured errors return an object such as:
+
+```json
+{
+  "error": "invalid review or insufficient authority"
+}
+```
+
 ## 9. Backend and SQLite details
 
 ### Input processing and storage
@@ -413,12 +599,26 @@ comparing with an external rule engine, use the public field names from
 | `payments` | One simulated payment per `(business_date, payee_id, method)`, including amount, status and simulated send time. |
 | `payment_requests` | Links each payment to its constituent requests; a request can be linked to at most one payment. |
 
+### Storage schema and constraints
+
+| Table | Column-level behavior |
+| --- | --- |
+| `closed_dates` | `business_date` is the primary key; `closed_at` is required. There can be one closure row per date. |
+| `requests` | `id` is an integer primary key. `business_date`, `payee_id`, `entered_by`, `inputs`, and `procedure_version` are required. `submitted_inputs`, `policy_variant`, `combined_amount`, route/reason, and release fields may be null. |
+| `events` | `id` is an integer primary key. `request_id`, `occurred_at`, `actor`, and `action` are required; route and reason may be null. `request_id` references `requests.id`. |
+| `payments` | `id` is an integer primary key. Date, payee, method, amount, status, and sent time are required. `(business_date, payee_id, method)` is unique, so a group can have no more than one payment per method. |
+| `payment_requests` | Composite primary key on `(payment_id, request_id)`; both sides have foreign keys. `request_id` is also unique, so a request cannot be linked to multiple payments. |
+
 There is an index on request business date and payee ID. Foreign keys are
-enabled on the application's connections. Timestamps are UTC ISO-formatted
-strings; amounts and JSON values are stored as text. On initialization,
-older request tables are extended with `submitted_inputs` and
-`policy_variant` if needed. Historical released requests are not converted
-into payment rows by that migration.
+enabled for every connection opened by the application. Timestamps are UTC
+ISO-formatted strings; amounts and JSON values are stored as text. Most
+financial and workflow validation is in Python rather than SQLite `CHECK`
+constraints.
+
+On initialization, older request tables are extended with `submitted_inputs`
+and `policy_variant` if needed. The migration is additive: it preserves
+existing values and leaves those columns null for older rows. Historical
+released requests are not converted into payment rows by that migration.
 
 ### Transaction boundaries
 
@@ -431,6 +631,25 @@ fields, and release events are committed together.
 This is a local simulation: a `simulated_sent` row is the result of release,
 not confirmation from an external payment system. There is no provider
 settlement status, retry processing, or reconciliation.
+
+### Concurrency and state transitions
+
+The server creates a separate SQLite connection per HTTP request and enables
+transactions with `BEGIN IMMEDIATE` for batch submission, closure, review,
+and escalation. This serializes SQLite writers and prevents competing
+writers from closing the same date or reviewing and releasing a pending group
+twice in normal operation.
+
+Every request starts unrouted. It is eligible for release only after the date
+has closed and routing has assigned a state. Reviews and escalations apply to
+the stored payee/date group, but the API still addresses the action by one
+request ID. A successful release sets both `released_by` and `released_at`
+and links the request to a payment; later review or escalation is rejected.
+
+This protects the local database transaction, but it is not an end-to-end
+distributed concurrency guarantee or idempotency mechanism. A network timeout
+after commit can leave the caller uncertain about the result; refresh by
+request/date state before retrying.
 
 ### Inspect SQLite directly
 
@@ -469,7 +688,11 @@ python -m unittest -v
 The API tests exercise the 11 procedure examples, split routing, group
 reviews, simulated payment links, invalid inputs, and exact decimal amounts.
 Other tests exercise the routing function, persistence, audit events, and
-database migration.
+database migration. The test suite also verifies static frontend serving,
+request/payment list endpoints, and rejects path-shaped frontend requests
+outside the asset directory. The current full suite contains 17 passing
+tests; rerun the command above after changes rather than relying on this
+recorded count.
 
 For comparison:
 
@@ -493,8 +716,18 @@ tests are not a replacement for running that cross-system harness.
 * There are no account details, destination verification, provider
   integration, idempotency keys, or duplicate-submission protection.
   Retrying a batch can create additional requests.
+* There is no OpenAPI/JSON Schema file, schema registry, or response version
+  field. This guide and the implementation/tests are the current contracts.
+  Backward-incompatible field or reason-code changes need coordinated updates.
 * The server cannot determine whether all same-day requests have arrived;
   the caller controls the cutoff. Once closed, that date stays closed.
+* The API accepts arbitrary length payee/actor strings after checking that
+  they are nonempty and has no configurable field-length, rate, or request
+  count limits beyond the 1 MiB HTTP body limit.
+* Audit actions are written by the application, but authentication,
+  non-repudiation, immutable append-only storage, time synchronization,
+  database encryption, backup validation, and tamper detection are external
+  concerns.
 * SQLite records can be changed or deleted outside the application. The
   application does not enforce the procedure's seven-year retention,
   backups, access controls, or tamper resistance.
